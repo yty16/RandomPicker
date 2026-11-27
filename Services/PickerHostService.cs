@@ -442,6 +442,9 @@ public class PickerHostService : IHostedService
             _onBreak = _lessons.CurrentState == TimeState.Breaking;
         }
 
+        // Alesco 班级要用摄像头时会发信号，收到就让出来。
+        AlescoCameraSignal.Start();
+
         // 宿主启动 IHostedService 的时候 Avalonia 主窗口不一定已经就绪，
         // 用 Background 优先级排队，等 UI 空下来再开窗口。
         // 记住上次的隐藏状态：藏起来了就不建窗口，而不是建完再藏（会闪一下）。
@@ -486,6 +489,8 @@ public class PickerHostService : IHostedService
             _lessons.CurrentTimeStateChanged -= OnTimeStateChanged;
             _lessons = null;
         }
+
+        AlescoCameraSignal.Stop();
         // 摄像头可能还热着，一定要关掉，否则指示灯会一直亮。
         return CameraPicker.DisposeAllAsync();
     }
@@ -1442,11 +1447,18 @@ public class PickerHostService : IHostedService
     /// <remarks>
     /// 整个过程要一两秒，全程在后台线程上跑，UI 只负责显示忙碌态。
     /// 检测不到人脸就退回按名单抽，并在卡片上说明原因——静默失败比抽错人更让人摸不着头脑。
+    /// 摄像头正让给 Alesco 班级（看班）时同样退回名单，不去抢摄像头。
     /// </remarks>
     private void PickFromPhoto(PickRequest request)
     {
         if (_shooting)
         {
+            return;
+        }
+
+        if (CameraPicker.IsYielding)
+        {
+            PickFromRoster(request, YieldNote);
             return;
         }
 
@@ -1473,10 +1485,15 @@ public class PickerHostService : IHostedService
                 }
 
                 // 拍不到 / 认不出来就退回名单，但要把原因说清楚。
-                PickFromRoster(request, $"拍照失败:{result.Message}，已改为按名单抽取");
+                PickFromRoster(request, result.Yielded
+                    ? YieldNote
+                    : $"拍照失败:{result.Message}，已改为按名单抽取");
             });
         });
     }
+
+    /// <summary>摄像头让给看班时，退回名单抽取附带的说明。</summary>
+    private const string YieldNote = "摄像头正被看班使用，已改为按名单抽取";
 
     /// <summary>
     /// 拍照抽到人了：弹人像、发提醒、记一条历史。普通拍照和局部框选都从这儿过，展示口径一致。
