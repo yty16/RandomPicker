@@ -9,6 +9,22 @@ using ClassIsland.Shared.Enums;
 namespace ClassIsland.RandomPicker.Models;
 
 /// <summary>
+/// 一份名单的档案信息：界面显示名 + 插件配置目录里的实际文件名。
+/// </summary>
+/// <remarks>
+/// 改名只改 <see cref="Name"/>，<see cref="FileName"/> 保持不变——
+/// 这样已经存好的抽选记录、快捷方式和自动化配置不会因为一次改名而失效。
+/// </remarks>
+public sealed class RosterProfile
+{
+    /// <summary>界面上显示的档案名，可随时改。</summary>
+    public string Name { get; set; } = "名单 1";
+
+    /// <summary>插件配置目录下的名单文件名（不含路径）。</summary>
+    public string FileName { get; set; } = "名单.txt";
+}
+
+/// <summary>
 /// 抽选模式。
 /// </summary>
 public enum PickMode
@@ -31,7 +47,17 @@ public enum PickMode
     /// 把当前名单按每组人数切成若干组，抽中一组后显示组名和组员。
     /// </summary>
     /// <remarks>小组有自己独立的轮次记录，和按人抽的「本轮已抽」互不干扰。</remarks>
-    Group
+    Group,
+
+    /// <summary>
+    /// 混合抽人：每一抽按设定概率随机决定走「拍照抽人」还是「名单抽人」。
+    /// </summary>
+    /// <remarks>
+    /// 和拍照模式里的「混入文字抽选」不是一回事——那个是拍照模式内部偶尔改抽名字，
+    /// 这里是整条抽选路线二选一。混合模式自身已经是一次随机，不再叠加文字概率。
+    /// 枚举值加在末尾，老配置文件里存的字符串不受影响。
+    /// </remarks>
+    Mixed
 }
 
 /// <summary>
@@ -50,6 +76,22 @@ public enum PickerSize
 public class PickerSettings
 {
     public PickMode Mode { get; set; } = PickMode.NoRepeat;
+
+    /// <summary>
+    /// 自动化设置的抽选限制："none" / "photo" / "roster"。
+    /// 非 none 时所有入口（悬浮窗 / URL / HTTP / 自动化）都只能用那一种方式抽，
+    /// 由「还原到行动触发前的抽人模式」行动解除。
+    /// </summary>
+    public string PickRestriction { get; set; } = "none";
+
+    /// <summary>
+    /// 设置限制之前的模式，用于「还原到行动触发前的抽人模式」。
+    /// -1 表示没有保存过；用 int 存而不是可空枚举，避免老配置反序列化出问题。
+    /// </summary>
+    public int ModeBeforeRestriction { get; set; } = -1;
+
+    /// <summary>是否禁用随机抽人（禁用后所有入口都不抽，仍可显示 / 隐藏悬浮窗）。</summary>
+    public bool PickDisabled { get; set; }
 
     public PickerSize Size { get; set; } = PickerSize.Medium;
 
@@ -76,7 +118,13 @@ public class PickerSettings
     #region 多份名单 / 小组抽选
 
     /// <summary>
-    /// 当前用第几份名单（1~5）。1 对应原来的 <c>名单.txt</c>，老配置升级后行为不变。
+    /// 名单档案列表。新装默认只有一份（原来的 <c>名单.txt</c>），按需添加。
+    /// </summary>
+    public List<RosterProfile> RosterProfiles { get; set; } = new() { new RosterProfile() };
+
+    /// <summary>
+    /// 当前用第几份名单，是 <see cref="RosterProfiles"/> 里的 1 基序号。
+    /// 老配置的 1~5 原样保留；启动时会按实际档案数收敛。
     /// </summary>
     public int ActiveRosterIndex { get; set; } = 1;
 
@@ -113,7 +161,15 @@ public class PickerSettings
     /// <summary>URL / 自动化动作没指定人数时，一次抽多少人。</summary>
     public int DefaultMultiCount { get; set; } = 3;
 
-    /// <summary>是否允许通过 <c>classisland://plugins/randompicker/...</c> 触发抽选。</summary>
+    /// <summary>
+    /// 外部控制总开关：一键切断 <c>classisland://</c> 链接与本地 HTTP 接口的全部入口
+    /// （抽选、悬浮窗显隐、状态与记录查询）。<b>默认开</b>，保持升级前行为。
+    /// <para/>
+    /// 即使总开关打开，两种入口仍各自受 <see cref="EnableUriPick"/> / <see cref="EnableHttpApi"/> 控制。
+    /// </summary>
+    public bool EnableExternalControl { get; set; } = true;
+
+    /// <summary>是否允许通过 <c>classisland://plugins/randompicker/...</c> 触发抽选（含显隐路由）。</summary>
     public bool EnableUriPick { get; set; } = true;
 
     /// <summary>
@@ -152,6 +208,103 @@ public class PickerSettings
     /// 悬浮窗缩放系数。1 = 原始大小，可调 0.5 ~ 2.0，乘在尺寸档位的直径上。
     /// </summary>
     public double FloatingWindowScale { get; set; } = 1.0;
+
+    #endregion
+
+    #region 悬浮窗外观与位置
+
+    /// <summary>悬浮窗常规不透明度（0.2 ~ 1.0）。</summary>
+    public double FloatingWindowOpacity { get; set; } = 1.0;
+
+    /// <summary>闲置一段时间后自动把悬浮窗调暗。</summary>
+    public bool IdleDimEnabled { get; set; }
+
+    /// <summary>闲置时的不透明度（0.1 ~ 1.0）。鼠标移入或抽人时立刻恢复常规透明度。</summary>
+    public double IdleOpacity { get; set; } = 0.35;
+
+    /// <summary>闲置判定秒数（0 ~ 3600）。填 0 表示关闭闲置判定：不变淡，也不触发「闲置后还原位置」。</summary>
+    public int IdleDelaySeconds { get; set; } = 10;
+
+    /// <summary>默认位置的 X 坐标。<see cref="int.MinValue"/> 表示还没设置过。</summary>
+    public int DefaultWindowX { get; set; } = int.MinValue;
+
+    /// <summary>默认位置的 Y 坐标。<see cref="int.MinValue"/> 表示还没设置过。</summary>
+    public int DefaultWindowY { get; set; } = int.MinValue;
+
+    /// <summary>下课时（进入课间）自动把悬浮窗还原到默认位置。</summary>
+    public bool AutoRestoreOnBreak { get; set; }
+
+    /// <summary>闲置判定触发时，顺便把悬浮窗还原到默认位置。</summary>
+    public bool AutoRestoreOnIdle { get; set; }
+
+    /// <summary>每天定时还原的时刻，逗号分隔的 HH:mm，例如「12:00,17:30」。留空 = 不启用。</summary>
+    public string AutoRestoreTimes { get; set; } = string.Empty;
+
+    /// <summary>默认位置是否已经设置过。</summary>
+    [JsonIgnore]
+    public bool HasDefaultPosition =>
+        DefaultWindowX != int.MinValue && DefaultWindowY != int.MinValue;
+
+    #endregion
+
+    #region 混合抽人 / 一次拍照多人
+
+    /// <summary>
+    /// 混合模式下这一抽走「拍照抽人」的概率（0 ~ 100）。其余概率走名单抽人。
+    /// </summary>
+    /// <remarks>0 = 永远名单，100 = 永远拍照，50 = 各一半。默认 50。</remarks>
+    public int MixedPhotoChance { get; set; } = 50;
+
+    /// <summary>
+    /// 混合模式抽到「名单」那一侧时，是否按「本轮内不重复」抽。
+    /// </summary>
+    /// <remarks>
+    /// 开着时名单侧沿用不重复轮次（和插件默认的 NoRepeat 手感一致），
+    /// 关掉则每次从全部名单里随机抽、只回避上一次。抽完立刻还原，不改用户的日常模式。
+    /// </remarks>
+    public bool MixedRosterNoRepeat { get; set; } = true;
+
+    /// <summary>
+    /// 拍照时一次抽几个人像（1 ~ 12）。
+    /// </summary>
+    /// <remarks>
+    /// 作用于悬浮窗点击、混合模式抽中拍照、以及没在请求里写死人数的自动化行动。
+    /// URL 的 <c>?count=</c> / <c>/photomulti</c> 明确写了人数时以 URL 为准。
+    /// 超过当场检出的人脸数时按人脸数封顶；拍照保存会为每个抽中者各存一张 B 版特写。
+    /// </remarks>
+    public int PhotoPickCount { get; set; } = 1;
+
+    #endregion
+
+    #region 抽选记录
+
+    /// <summary>
+    /// 是否记录每次抽选（时间、名字、当时的课 / 课间、抽选方式、照片路径）。
+    /// </summary>
+    /// <remarks>
+    /// 只写本机插件配置目录下的 <c>抽选记录.json</c>，纯文本、不上传、不内嵌照片。
+    /// 默认开；关掉之后已有的记录保留，随时可以在设置页清空或导出 CSV。
+    /// </remarks>
+    public bool EnablePickHistory { get; set; } = true;
+
+    /// <summary>最多保留多少条记录（10 ~ 10000）。超出时丢掉最旧的，默认 500。</summary>
+    public int MaxPickHistory { get; set; } = 500;
+
+    #endregion
+
+    #region 抽中后朗读名字
+
+    /// <summary>名单抽人抽中后是否自动朗读名字。默认关闭，需要自己打开。</summary>
+    public bool EnableSpeechOnPick { get; set; }
+
+    /// <summary>朗读语速，-10 ~ 10，0 为系统默认。</summary>
+    public int SpeechRate { get; set; }
+
+    /// <summary>朗读音量，0 ~ 100，默认 100。</summary>
+    public int SpeechVolume { get; set; } = 100;
+
+    /// <summary>指定语音名；留空用系统默认语音。</summary>
+    public string? SpeechVoiceName { get; set; }
 
     #endregion
 
@@ -234,13 +387,45 @@ public class PickerSettings
     public double CropHeightFactor { get; set; } = 2.4;
 
     /// <summary>
-    /// 把拍到的原图存到插件配置目录。
+    /// 把抽选照片存到插件配置目录。
     /// </summary>
     /// <remarks>
     /// <b>默认关。</b>教室合影是学生的影像，没有必要就不落盘——
     /// 不开的时候整张照片只在内存里待到裁完就丢。
+    /// 开启后每次成功抽选会存两版：A 版全图原图、B 版聚焦抽中者的特写。
     /// </remarks>
     public bool SavePhotos { get; set; }
+
+    /// <summary>照片保存目录。留空（默认）表示插件配置目录下的「照片」子目录。</summary>
+    public string PhotoSaveDirectory { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 是否只在画面的某个矩形区域内检测人脸。默认关闭（检测整帧）。
+    /// </summary>
+    public bool UsePhotoRegion { get; set; }
+
+    /// <summary>选区左边界，占画面宽度的 0~1。</summary>
+    public double PhotoRegionLeft { get; set; }
+
+    /// <summary>选区上边界，占画面高度的 0~1。</summary>
+    public double PhotoRegionTop { get; set; }
+
+    /// <summary>选区右边界，占画面宽度的 0~1。</summary>
+    public double PhotoRegionRight { get; set; } = 1.0;
+
+    /// <summary>选区下边界，占画面高度的 0~1。</summary>
+    public double PhotoRegionBottom { get; set; } = 1.0;
+
+    #endregion
+
+    #region 右键菜单自定义
+
+    /// <summary>
+    /// 悬浮窗右键菜单里显示哪些项、按什么顺序显示。
+    /// 列表顺序即菜单顺序；<see cref="ContextMenuItemConfig.Visible"/> 为 false 的项不显示。
+    /// 新版本加了菜单项时由 <see cref="ContextMenuCatalog.Normalize"/> 自动补齐。
+    /// </summary>
+    public List<ContextMenuItemConfig> ContextMenuItems { get; set; } = ContextMenuCatalog.DefaultConfigs();
 
     #endregion
 

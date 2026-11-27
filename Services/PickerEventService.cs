@@ -30,6 +30,15 @@ public sealed class PickerEventService
     /// <summary>悬浮窗显示 / 隐藏状态变化时触发（自动化「当隐藏时 / 当显示时」触发器订阅它）。</summary>
     public event EventHandler<FloatingWindowVisibilityEventArgs>? FloatingWindowVisibilityChanged;
 
+    /// <summary>悬浮窗位置还原到默认位置后触发。</summary>
+    public event EventHandler<WindowPositionRestoredEventArgs>? WindowPositionRestored;
+
+    /// <summary>切换到另一份名单档案后触发（手动、设置页、URL / 自动化都算）。</summary>
+    public event EventHandler<RosterEventArgs>? RosterSwitched;
+
+    /// <summary>某份名单档案的内容重新载入后触发（文件改动、手动刷新、行动重载都算）。</summary>
+    public event EventHandler<RosterEventArgs>? RosterContentChanged;
+
     /// <summary>发布一次抽选结果。</summary>
     public void Publish(PickEventArgs args)
     {
@@ -49,4 +58,15 @@ public sealed class PickerEventService
     {
         FloatingWindowVisibilityChanged?.Invoke(this, new FloatingWindowVisibilityEventArgs { IsVisible = visible });
     }
+
+    /// <summary>广播一次位置还原。</summary>
+    public void PublishWindowPositionRestored(string reason) =>
+        WindowPositionRestored?.Invoke(this, new WindowPositionRestoredEventArgs { Reason = reason });
+
+    /// <summary>广播一次档案切换。</summary>
+    public void PublishRosterSwitched(RosterEventArgs args) => RosterSwitched?.Invoke(this, args);
+
+    /// <summary>广播一次档案内容重新载入。</summary>
+    public void PublishRosterContentChanged(RosterEventArgs args) =>
+        RosterContentChanged?.Invoke(this, args);
 }

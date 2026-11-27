@@ -107,6 +107,17 @@ public sealed class FloatingWindowHiddenTrigger(PickerEventService events) : Tri
     }
 }
 
+/// <summary>当悬浮窗被还原到默认位置时（手动、下课、定时、闲置、自动化都会触发）。</summary>
+[TriggerInfo("gordon.randompicker.trigger.positionRestored", "当悬浮窗位置还原时", "\uE8A5")]
+public sealed class WindowPositionRestoredTrigger(PickerEventService events) : TriggerBase
+{
+    public override void Loaded() => events.WindowPositionRestored += OnRestored;
+
+    public override void UnLoaded() => events.WindowPositionRestored -= OnRestored;
+
+    private void OnRestored(object? sender, WindowPositionRestoredEventArgs e) => Trigger();
+}
+
 /// <summary>当悬浮窗被显示时。</summary>
 [TriggerInfo("gordon.randompicker.trigger.windowShown", "当悬浮窗显示时", "\uE8A5")]
 public sealed class FloatingWindowShownTrigger(PickerEventService events) : TriggerBase
@@ -118,6 +129,83 @@ public sealed class FloatingWindowShownTrigger(PickerEventService events) : Trig
     private void OnChanged(object? sender, FloatingWindowVisibilityEventArgs e)
     {
         if (e.IsVisible)
+        {
+            Trigger();
+        }
+    }
+}
+
+/// <summary>切换到任意档案时（手动菜单、设置页、URL、自动化都算）。</summary>
+[TriggerInfo("gordon.randompicker.trigger.rosterSwitched", "当切换档案时", "\uE8A5")]
+public sealed class RosterSwitchedTrigger(PickerEventService events) : TriggerBase
+{
+    public override void Loaded() => events.RosterSwitched += OnSwitched;
+
+    public override void UnLoaded() => events.RosterSwitched -= OnSwitched;
+
+    private void OnSwitched(object? sender, RosterEventArgs e) => Trigger();
+}
+
+/// <summary>只有切到指定档案时才触发；档案名在触发器设置里选。</summary>
+[TriggerInfo("gordon.randompicker.trigger.rosterSelected", "当选中指定档案时", "\uE8A5")]
+public sealed class SpecificRosterSwitchedTrigger(PickerEventService events)
+    : TriggerBase<PickerRosterMatchSettings>
+{
+    public override void Loaded() => events.RosterSwitched += OnSwitched;
+
+    public override void UnLoaded() => events.RosterSwitched -= OnSwitched;
+
+    private void OnSwitched(object? sender, RosterEventArgs e)
+    {
+        var settings = Settings;
+        if (settings is not null && PickerMatch.MatchesProfile(e.Name, settings.RosterProfile))
+        {
+            Trigger();
+        }
+    }
+}
+
+/// <summary>
+/// 指定档案抽人时。比「名单抽人时」精确一个档案维度；
+/// 设置里留空表示任意档案抽人都触发。拍照抽人没有档案，不会触发。
+/// </summary>
+[TriggerInfo("gordon.randompicker.trigger.profilePicked", "当指定档案抽人时", "\uE8A5")]
+public sealed class ProfilePickedTrigger(PickerEventService events)
+    : TriggerBase<PickerRosterMatchSettings>
+{
+    public override void Loaded() => events.Picked += OnPicked;
+
+    public override void UnLoaded() => events.Picked -= OnPicked;
+
+    private void OnPicked(object? sender, PickEventArgs args)
+    {
+        var settings = Settings;
+        if (settings is null || args.Source == PickSource.Photo ||
+            string.IsNullOrWhiteSpace(args.RosterName))
+        {
+            return;
+        }
+
+        if (PickerMatch.MatchesProfile(args.RosterName, settings.RosterProfile))
+        {
+            Trigger();
+        }
+    }
+}
+
+/// <summary>名单文件保存或手动重载后触发；设置里可只挑某一份档案。</summary>
+[TriggerInfo("gordon.randompicker.trigger.rosterChanged", "当档案内容变化时", "\uE8A5")]
+public sealed class RosterContentChangedTrigger(PickerEventService events)
+    : TriggerBase<PickerRosterMatchSettings>
+{
+    public override void Loaded() => events.RosterContentChanged += OnChanged;
+
+    public override void UnLoaded() => events.RosterContentChanged -= OnChanged;
+
+    private void OnChanged(object? sender, RosterEventArgs e)
+    {
+        var settings = Settings;
+        if (settings is not null && PickerMatch.MatchesProfile(e.Name, settings.RosterProfile))
         {
             Trigger();
         }

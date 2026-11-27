@@ -15,12 +15,19 @@ internal static class PickerActionBuilder
     {
         var s = settings ?? new PickerActionSettings();
         var kind = forced != PickKind.Auto ? forced : PickerMatch.ParseKind(s.Kind);
+        // Count <= 0 表示「没填人数、跟随设置」：拍照类行动据此用插件里的「一次抽几人」，
+        // 名单类行动则自然落到 1 人。填了人数就原样生效，不被设置覆盖。
+        var countSpecified = s.Count > 0;
 
         return new PickRequest
         {
             Kind = kind,
-            Count = Math.Clamp(s.Count <= 0 ? 1 : s.Count, 1, 50),
+            Count = countSpecified ? Math.Clamp(s.Count, 1, 50) : 1,
+            CountSpecified = countSpecified,
             Roster = PickerMatch.ParseRoster(s.Roster),
+            RosterProfile = string.IsNullOrWhiteSpace(s.RosterProfile)
+                ? null
+                : s.RosterProfile.Trim(),
             ShowCenterReveal = s.ShowCenterReveal,
             ShowNotification = s.ShowNotification,
             // 行动里明确选了「拍照抽人」就该真的拍照，不要被混入文字的概率改掉。
@@ -101,6 +108,63 @@ public sealed class MultiPickAction(PickerEventService events) : ActionBase<Pick
     }
 }
 
+/// <summary>
+/// 混合抽人：每一抽按插件设置里的概率随机决定拍照还是名单。
+/// </summary>
+/// <remarks>
+/// 没填人数时把 <c>Count</c> 留 0，交给宿主按设置补：名单侧抽 1 人，
+/// 拍照侧按「拍照一次抽几人」。填了人数就以填的为准。
+/// </remarks>
+[ActionInfo("gordon.randompicker.action.mixed", "混合抽人", "\uE8A5",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class MixedPickAction(PickerEventService events) : ActionBase<PickerActionSettings>
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        var settings = Settings ?? new PickerActionSettings();
+        PickerActionBuilder.Run(events,
+            new PickerActionSettings
+            {
+                Kind = settings.Kind,
+                Count = settings.Count > 1 ? settings.Count : 0,
+                Roster = settings.Roster,
+                RosterProfile = settings.RosterProfile,
+                ShowCenterReveal = settings.ShowCenterReveal,
+                ShowNotification = settings.ShowNotification
+            }, PickKind.Mixed);
+    }
+}
+
+/// <summary>
+/// 一次拍照抽多人。人数没填时按设置里的「拍照一次抽几人」，并确保至少 2 人。
+/// </summary>
+[ActionInfo("gordon.randompicker.action.photoMulti", "拍照抽多人", "\uE722",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class PhotoMultiPickAction(PickerEventService events, PickerHostService host)
+    : ActionBase<PickerActionSettings>
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        var settings = Settings ?? new PickerActionSettings();
+        var count = settings.Count > 1
+            ? settings.Count
+            : Math.Clamp(Math.Max(2, host.Settings.PhotoPickCount), 2, 12);
+
+        PickerActionBuilder.Run(events,
+            new PickerActionSettings
+            {
+                Kind = settings.Kind,
+                Count = count,
+                Roster = settings.Roster,
+                RosterProfile = settings.RosterProfile,
+                ShowCenterReveal = settings.ShowCenterReveal,
+                ShowNotification = settings.ShowNotification
+            }, PickKind.Photo);
+    }
+}
+
 /// <summary>抽一个小组。组员人数在插件设置里配。</summary>
 [ActionInfo("gordon.randompicker.action.group", "抽一个小组", "\uE902",
     defaultGroupToMenu: "随机抽选")]
@@ -125,6 +189,18 @@ public sealed class HideFloatingWindowAction(PickerHostService host) : ActionBas
     }
 }
 
+/// <summary>把悬浮窗还原到设置页里记下的默认位置。</summary>
+[ActionInfo("gordon.randompicker.action.restorePosition", "还原悬浮窗位置", "\uE8A5",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class RestoreWindowPositionAction(PickerHostService host) : ActionBase
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        host.RestoreWindowPosition("automation");
+    }
+}
+
 /// <summary>显示悬浮窗。</summary>
 [ActionInfo("gordon.randompicker.action.showWindow", "显示悬浮窗", "\uE8A5",
     defaultGroupToMenu: "随机抽选")]
@@ -134,5 +210,108 @@ public sealed class ShowFloatingWindowAction(PickerHostService host) : ActionBas
     {
         await base.OnInvoke();
         host.SetFloatingWindowVisible(true);
+    }
+}
+
+/// <summary>切换到指定名单档案，只切换不抽人。</summary>
+[ActionInfo("gordon.randompicker.action.switchRoster", "切换到指定档案", "\uE8A5",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class SwitchRosterAction(PickerHostService host) : ActionBase<PickerActionSettings>
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        var index = host.FindProfileIndex(Settings?.RosterProfile);
+        if (index > 0)
+        {
+            host.SwitchRoster(index, "automation");
+        }
+    }
+}
+
+/// <summary>
+/// 按指定档案抽一次：只改这一抽的名单，不切当前档案。
+/// 档案名找不到时宿主自动回落到当前档案，不会什么都不抽。
+/// </summary>
+[ActionInfo("gordon.randompicker.action.profilePick", "按指定档案抽人", "\uE8A5",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class ProfilePickAction(PickerEventService events) : ActionBase<PickerActionSettings>
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        PickerActionBuilder.Run(events, Settings, PickKind.Roster);
+    }
+}
+
+/// <summary>立刻重读指定名单档案，不必等文件监视器或手动刷新。</summary>
+[ActionInfo("gordon.randompicker.action.reloadRoster", "重新载入指定档案", "\uE8A5",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class ReloadRosterAction(PickerHostService host) : ActionBase<PickerActionSettings>
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        host.ReloadRoster(Settings?.RosterProfile);
+    }
+}
+
+/// <summary>之后所有抽选只能用拍照方式，直到「还原抽人模式」行动执行。</summary>
+[ActionInfo("gordon.randompicker.action.photoOnly", "仅允许拍照抽人", "\uE722",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class AllowPhotoOnlyAction(PickerHostService host) : ActionBase
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        host.SetPickRestriction("photo");
+    }
+}
+
+/// <summary>之后所有抽选只能用名单方式，直到「还原抽人模式」行动执行。</summary>
+[ActionInfo("gordon.randompicker.action.rosterOnly", "仅允许名单抽人", "\uE8A5",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class AllowRosterOnlyAction(PickerHostService host) : ActionBase
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        host.SetPickRestriction("roster");
+    }
+}
+
+/// <summary>还原到「仅允许 …」行动触发之前的抽人模式。</summary>
+[ActionInfo("gordon.randompicker.action.restoreMode", "还原抽人模式", "\uE8A5",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class RestorePickModeAction(PickerHostService host) : ActionBase
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        host.RestorePickMode();
+    }
+}
+
+/// <summary>禁用所有抽选入口（悬浮窗、URL、HTTP、自动化都不抽）。</summary>
+[ActionInfo("gordon.randompicker.action.disablePick", "禁用随机抽人", "\uE8A5",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class DisablePickingAction(PickerHostService host) : ActionBase
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        host.SetPickDisabled(true);
+    }
+}
+
+/// <summary>重新启用抽选。</summary>
+[ActionInfo("gordon.randompicker.action.enablePick", "启用随机抽人", "\uE8A5",
+    defaultGroupToMenu: "随机抽选")]
+public sealed class EnablePickingAction(PickerHostService host) : ActionBase
+{
+    protected override async Task OnInvoke()
+    {
+        await base.OnInvoke();
+        host.SetPickDisabled(false);
     }
 }

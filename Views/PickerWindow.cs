@@ -43,6 +43,8 @@ public class PickerWindow : Window
     private readonly TextBlock _label;
     private readonly TextBlock _counter;
     private readonly DispatcherTimer _holdTimer;
+    /// <summary>每秒检查一次是不是闲置了：闲置时变淡，必要时也顺手还原位置。</summary>
+    private readonly DispatcherTimer _idleTimer;
 
     /// <summary>设置菜单。复用同一个实例，每次打开前换 ItemsSource。</summary>
     private MenuFlyout? _menu;
@@ -58,6 +60,9 @@ public class PickerWindow : Window
     private int _menuSerial;
     private Point _pressOrigin;
     private PixelPoint _grabOffset;
+    private bool _idle;
+    private bool _pointerInside;
+    private DateTime _lastActivity = DateTime.UtcNow;
 
     public PickerWindow(PickerSettings settings, RosterService roster, PickerHostService? host = null)
     {
@@ -136,18 +141,35 @@ public class PickerWindow : Window
         _holdTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(HoldMilliseconds) };
         _holdTimer.Tick += OnHoldElapsed;
 
+        _idleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _idleTimer.Tick += OnIdleTick;
+
         PointerPressed += OnPointerPressed;
         PointerMoved += OnPointerMoved;
         PointerReleased += OnPointerReleased;
-        PointerEntered += (_, _) => _knob.Opacity = 0.92;
-        PointerExited += (_, _) => _knob.Opacity = 1.0;
+        PointerEntered += (_, _) =>
+        {
+            _pointerInside = true;
+            _knob.Opacity = 0.92;
+            NoteActivity();
+        };
+        PointerExited += (_, _) =>
+        {
+            _pointerInside = false;
+            _knob.Opacity = 1.0;
+            NoteActivity();
+        };
         PositionChanged += (_, _) => ClampToScreen();
 
+        ApplyAppearance();
         _roster.RosterChanged += (_, _) => Dispatcher.UIThread.Post(RefreshCounter);
     }
 
     /// <summary>用户请求抽一个人。</summary>
     public event EventHandler? PickRequested;
+
+    /// <summary>用户要求打开「局部拍照抽人」——实时画面 + 手动拖框，抽完即关。</summary>
+    public event EventHandler? PhotoRegionPickRequested;
 
     /// <summary>设置被菜单改动，需要持久化。</summary>
     public event EventHandler? SettingsChanged;
@@ -184,6 +206,7 @@ public class PickerWindow : Window
             _menu?.Hide();
             _holdTimer.Stop();
             _flashTimer?.Stop();
+            _idleTimer.Stop();
             _topmost?.Suspend();
             Hide();
             return;
@@ -193,6 +216,8 @@ public class PickerWindow : Window
         _topmost?.Resume();
         ApplyAccent();
         RefreshCounter();
+        NoteActivity();
+        ApplyAppearance();
     }
 
     #endregion
@@ -250,6 +275,13 @@ public class PickerWindow : Window
             return;
         }
 
+        if (_settings.Mode == PickMode.Mixed)
+        {
+            // 混合模式两条路线都可能走，显示名单剩余人数同样会误导。
+            _counter.Text = "混合";
+            return;
+        }
+
         var total = _roster.Names.Count;
         if (total == 0)
         {
@@ -280,6 +312,7 @@ public class PickerWindow : Window
     /// </remarks>
     public void SetBusy(bool busy)
     {
+        NoteActivity();
         _busy = busy;
         if (busy)
         {
@@ -302,6 +335,7 @@ public class PickerWindow : Window
     /// <remarks>课间禁用时点一下圆钮什么都不发生会很莫名其妙，得告诉用户为什么没反应。</remarks>
     public void FlashMessage(string text)
     {
+        NoteActivity();
         _flashTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2000) };
         _flashTimer.Stop();
         _flashTimer.Tick -= OnFlashElapsed;
@@ -318,6 +352,76 @@ public class PickerWindow : Window
         _flashTimer?.Stop();
         _label.FontSize = _settings.Diameter * 0.30;
         RefreshCounter();
+    }
+
+    #endregion
+
+    #region 透明度与闲置
+
+    /// <summary>按设置重刷透明度和闲置计时器。设置页改完外观后调一下。</summary>
+    public void ApplyAppearance()
+    {
+        _idle = false;
+        NoteActivity();
+        ApplyOpacity();
+
+        // 「闲置变淡」和「闲置后还原位置」共用一个计时器。
+        // 判定时间填 0 就是总闸：连计时器都不起，两个功能一起关掉。
+        if (!_hidden && _settings.IdleDelaySeconds > 0 &&
+            (_settings.IdleDimEnabled || _settings.AutoRestoreOnIdle))
+        {
+            _idleTimer.Start();
+        }
+        else
+        {
+            _idleTimer.Stop();
+        }
+    }
+
+    /// <summary>常规透明度 / 闲置透明度二选一。</summary>
+    private void ApplyOpacity()
+    {
+        var value = _idle && _settings.IdleDimEnabled
+            ? _settings.IdleOpacity
+            : _settings.FloatingWindowOpacity;
+        Opacity = Math.Clamp(value, 0.1, 1.0);
+    }
+
+    /// <summary>任何一次交互都算「在用」：恢复透明度并重新计时。</summary>
+    public void NoteActivity()
+    {
+        _lastActivity = DateTime.UtcNow;
+        if (!_idle)
+        {
+            return;
+        }
+
+        _idle = false;
+        ApplyOpacity();
+    }
+
+    private void OnIdleTick(object? sender, EventArgs e)
+    {
+        if (_hidden || _pointerInside || _idle)
+        {
+            return;
+        }
+
+        if (!_settings.IdleDimEnabled && !_settings.AutoRestoreOnIdle)
+        {
+            return;
+        }
+
+        var delay = Math.Clamp(_settings.IdleDelaySeconds, 0, 3600);
+        if (delay <= 0 || (DateTime.UtcNow - _lastActivity).TotalSeconds < delay)
+        {
+            return;
+        }
+
+        _idle = true;
+        ApplyOpacity();
+        // 宿主可能还会按「闲置后还原位置」把窗口挪回默认位。
+        _host?.OnWindowIdle();
     }
 
     #endregion
@@ -351,6 +455,9 @@ public class PickerWindow : Window
 
         _topmost = new TopmostEnforcer(this);
         _topmost.Attach();
+
+        NoteActivity();
+        ApplyAppearance();
     }
 
     /// <summary>
@@ -393,12 +500,32 @@ public class PickerWindow : Window
         _settings.WindowY = Position.Y;
     }
 
+    /// <summary>把悬浮窗挪回指定坐标（默认位置），并同步写回当前位置。</summary>
+    public void RestorePosition(int x, int y)
+    {
+        Position = new PixelPoint(x, y);
+        ClampToScreen();
+        CapturePosition();
+        // 刻意不重置闲置状态：闲置触发的自动还原不该把刚变淡的窗口又点亮。
+    }
+
+    /// <summary>把悬浮窗此刻的位置记为默认位置，并通知宿主持久化。</summary>
+    public void SetDefaultPosition()
+    {
+        CapturePosition();
+        _settings.DefaultWindowX = _settings.WindowX;
+        _settings.DefaultWindowY = _settings.WindowY;
+        SettingsChanged?.Invoke(this, EventArgs.Empty);
+        NoteActivity();
+    }
+
     #endregion
 
     #region 交互
 
     private void OnPointerPressed(object? sender, PointerPressedEventArgs e)
     {
+        NoteActivity();
         var point = e.GetCurrentPoint(this);
         if (point.Properties.IsRightButtonPressed)
         {
@@ -450,6 +577,7 @@ public class PickerWindow : Window
 
     private void OnPointerMoved(object? sender, PointerEventArgs e)
     {
+        NoteActivity();
         if (!_pointerDown || _menuOpened)
         {
             return;
@@ -479,6 +607,7 @@ public class PickerWindow : Window
 
     private void OnPointerReleased(object? sender, PointerReleasedEventArgs e)
     {
+        NoteActivity();
         if (!_pointerDown)
         {
             return;
@@ -529,6 +658,7 @@ public class PickerWindow : Window
     /// </remarks>
     private void ShowMenu()
     {
+        NoteActivity();
         // 触摸长按时指针还被窗口捕获着，捕获期间事件不会进弹出层——
         // 菜单能弹出来但点不动。弹之前先把捕获放掉。
         _capturedPointer?.Capture(null);
@@ -586,6 +716,7 @@ public class PickerWindow : Window
 
     /// <summary>
     /// 菜单内容。每次打开都重新构建，勾选状态和剩余人数才是当前的。
+    /// 显示哪些项、按什么顺序显示，由 <see cref="PickerSettings.ContextMenuItems"/> 决定。
     /// </summary>
     private object[] BuildMenuItems()
     {
@@ -595,35 +726,51 @@ public class PickerWindow : Window
         var size = new RadioGroup("picker.size" + suffix);
         var hold = new RadioGroup("picker.hold" + suffix);
         var roster = new RadioGroup("picker.roster" + suffix);
+        var photoCount = new RadioGroup("picker.photoCount" + suffix);
 
         var total = _roster.Names.Count;
         var remaining = _roster.RemainingInRound(_settings);
         var groupTotal = GroupService.GroupCount(total, _settings.GroupSize);
         var groupRemaining = Math.Max(0, groupTotal - (_settings.DrawnGroupsThisRound?.Count ?? 0));
 
-        return
-        [
+        // 头部两项是核心操作，不参与自定义，始终排在最前。
+        var items = new List<object>
+        {
             Header(_settings.Mode == PickMode.Photo
                 ? "拍照抽人"
-                : total == 0
-                    ? "名单是空的"
-                    : _settings.Mode == PickMode.Group
-                        ? $"本轮还剩 {groupRemaining} / {groupTotal} 组"
-                        : _settings.Mode == PickMode.NoRepeat
-                            ? $"本轮还剩 {remaining} / {total} 人"
-                            : $"共 {total} 人"),
-            Item("抽一个", () => PickRequested?.Invoke(this, EventArgs.Empty)),
-            new Separator(),
+                : _settings.Mode == PickMode.Mixed
+                    ? $"混合抽人（拍照 {Math.Clamp(_settings.MixedPhotoChance, 0, 100)}%）"
+                    : total == 0
+                        ? "名单是空的"
+                        : _settings.Mode == PickMode.Group
+                            ? $"本轮还剩 {groupRemaining} / {groupTotal} 组"
+                            : _settings.Mode == PickMode.NoRepeat
+                                ? $"本轮还剩 {remaining} / {total} 人"
+                                : $"共 {total} 人"),
+            Item("抽一个", () => PickRequested?.Invoke(this, EventArgs.Empty))
+        };
 
-            mode.Add("随机抽选", _settings.Mode == PickMode.Random,
+        // 稳定 key → 菜单项。用户改了顺序/显隐也只是换一批键进来，构建逻辑不变。
+        MenuItem? Build(string key) => key switch
+        {
+            "mode-random" => mode.Add("随机抽选", _settings.Mode == PickMode.Random,
                 () => SetMode(PickMode.Random)),
-            mode.Add("本轮内不重复", _settings.Mode == PickMode.NoRepeat,
+            "mode-norepeat" => mode.Add("本轮内不重复", _settings.Mode == PickMode.NoRepeat,
                 () => SetMode(PickMode.NoRepeat)),
-            mode.Add("小组抽选", _settings.Mode == PickMode.Group,
+            "mode-group" => mode.Add("小组抽选", _settings.Mode == PickMode.Group,
                 () => SetMode(PickMode.Group)),
-            mode.Add("拍照抽人", _settings.Mode == PickMode.Photo,
+            "mode-photo" => mode.Add("拍照抽人", _settings.Mode == PickMode.Photo,
                 () => SetMode(PickMode.Photo)),
-            Item("开始新一轮", () =>
+            "mode-mixed" => mode.Add("混合抽人", _settings.Mode == PickMode.Mixed,
+                () => SetMode(PickMode.Mixed)),
+            "photo-region" => Item("局部拍照抽人（框选）",
+                () => PhotoRegionPickRequested?.Invoke(this, EventArgs.Empty)),
+            "photo-count" => new MenuItem
+            {
+                Header = "拍照一次抽几人",
+                ItemsSource = BuildPhotoCountItems(photoCount)
+            },
+            "new-round" => Item("开始新一轮", () =>
             {
                 if (_settings.Mode == PickMode.Group)
                 {
@@ -637,22 +784,19 @@ public class PickerWindow : Window
                 RefreshCounter();
                 SettingsChanged?.Invoke(this, EventArgs.Empty);
             }),
-            new Separator(),
-
-            Item("打开当前名单", OpenRosterFile),
-            Item("重新载入名单", () =>
+            "open-roster" => Item("打开当前名单", OpenRosterFile),
+            "open-history" => Item("打开抽选记录", () => _host?.OpenHistoryFile()),
+            "reload-roster" => Item("重新载入名单", () =>
             {
                 _roster.Reload();
                 RefreshCounter();
             }),
-            new MenuItem
+            "switch-roster" => new MenuItem
             {
                 Header = "切换名单",
                 ItemsSource = BuildRosterItems(roster)
             },
-            new Separator(),
-
-            new MenuItem
+            "window-size" => new MenuItem
             {
                 Header = "悬浮窗大小",
                 ItemsSource = new object[]
@@ -665,7 +809,7 @@ public class PickerWindow : Window
                         () => SetSize(PickerSize.Large))
                 }
             },
-            new MenuItem
+            "after-pick" => new MenuItem
             {
                 Header = "抽中之后",
                 ItemsSource = new object[]
@@ -689,10 +833,60 @@ public class PickerWindow : Window
                         () => SetHold(4.0))
                 }
             },
-            new Separator(),
+            "set-default-pos" => Item("把当前位置设为默认", () => SetDefaultPosition()),
+            "restore-pos" => Item("还原到默认位置", () => _host?.RestoreWindowPosition("manual")),
+            "hide" => Item("隐藏悬浮窗", () => HideRequested?.Invoke(this, EventArgs.Empty)),
+            _ => null
+        };
 
-            Item("隐藏悬浮窗", () => HideRequested?.Invoke(this, EventArgs.Empty))
-        ];
+        // 按用户配置顺序输出；分组变化时插一条分隔线，避免出现空分隔线。
+        var lastGroup = "head";
+        foreach (var config in ContextMenuCatalog.Normalize(_settings.ContextMenuItems))
+        {
+            if (!config.Visible)
+            {
+                continue;
+            }
+
+            var meta = ContextMenuCatalog.Meta(config.Key);
+            if (meta is null)
+            {
+                continue;
+            }
+
+            var item = Build(config.Key);
+            if (item is null)
+            {
+                continue;
+            }
+
+            if (lastGroup != meta.Group)
+            {
+                items.Add(new Separator());
+            }
+
+            items.Add(item);
+            lastGroup = meta.Group;
+        }
+
+        return items.ToArray();
+    }
+
+    /// <summary>
+    /// 「拍照一次抽几人」子菜单。和设置页的滑条共用 <see cref="PickerSettings.PhotoPickCount"/>，
+    /// 1 ~ 12 人，超过当场检出的人脸数时按人脸数封顶。
+    /// </summary>
+    private object[] BuildPhotoCountItems(RadioGroup group)
+    {
+        var items = new object[12];
+        for (var i = 1; i <= 12; i++)
+        {
+            var count = i;
+            items[i - 1] = group.Add($"{i} 人", _settings.PhotoPickCount == i,
+                () => SetPhotoCount(count));
+        }
+
+        return items;
     }
 
     /// <summary>「切换名单」子菜单，每项显示该份名单的人数。</summary>
@@ -703,8 +897,9 @@ public class PickerWindow : Window
             return [Header("插件未就绪")];
         }
 
-        var items = new object[PickerHostService.RosterSlots];
-        for (var i = 1; i <= PickerHostService.RosterSlots; i++)
+        var count = _host.Profiles.Count;
+        var items = new object[count];
+        for (var i = 1; i <= count; i++)
         {
             var index = i;
             items[i - 1] = group.Add(_host.RosterLabel(index),
@@ -762,6 +957,13 @@ public class PickerWindow : Window
         SettingsChanged?.Invoke(this, EventArgs.Empty);
     }
 
+    private void SetPhotoCount(int count)
+    {
+        _settings.PhotoPickCount = Math.Clamp(count, 1, 12);
+        RefreshCounter();
+        SettingsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
     private void SetHold(double seconds)
     {
         _settings.RevealSeconds = seconds;
@@ -786,6 +988,7 @@ public class PickerWindow : Window
     {
         _holdTimer.Stop();
         _flashTimer?.Stop();
+        _idleTimer.Stop();
         _menu?.Hide();
         _topmost?.Dispose();
         base.OnClosed(e);

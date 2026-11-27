@@ -57,8 +57,17 @@ internal static class PickerMatch
         "roster" => PickKind.Roster,
         "photo" => PickKind.Photo,
         "group" => PickKind.Group,
+        "mixed" => PickKind.Mixed,
         _ => PickKind.Auto
     };
+
+    /// <summary>
+    /// 档案名匹配。设置里留空表示「不限定档案」，触发器用它做可选过滤；
+    /// 规则侧若要求必须指定档案，调用方自己先判空。
+    /// </summary>
+    public static bool MatchesProfile(string actual, string? configured) =>
+        string.IsNullOrWhiteSpace(configured) ||
+        string.Equals(actual, configured.Trim(), StringComparison.OrdinalIgnoreCase);
 
     public static PickRosterSource ParseRoster(string? roster) => roster switch
     {

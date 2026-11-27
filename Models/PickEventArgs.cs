@@ -36,6 +36,45 @@ public sealed class PickEventArgs : EventArgs
     /// <summary>抽选发生的时间。</summary>
     public DateTimeOffset Time { get; init; } = DateTimeOffset.Now;
 
+    /// <summary>
+    /// 抽选当时的时间状态，例如「数学 · 上课」「课间」「放学」。
+    /// 由宿主在发布事件前填上：课程服务取不到时写「未获取课程状态」。
+    /// </summary>
+    public string LessonState { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 拍照抽人时保存下来的 B 版特写图片完整路径（聚焦抽中者）。
+    /// 一次抽多人时按顺序排列；没开「保存照片」或不是拍照抽人时为空。
+    /// </summary>
+    public IReadOnlyList<string> PhotoPaths { get; init; } = Array.Empty<string>();
+
+    /// <summary>拍照抽人时保存下来的 A 版整帧全图路径。</summary>
+    public string? FullPhotoPath { get; init; }
+
+    /// <summary>
+    /// 这一抽实际用的是哪份名单档案的显示名（拍照抽人为空）。
+    /// 自动化「当指定档案抽人时」和规则「最近一次抽选来自指定档案」读它。
+    /// </summary>
+    public string RosterName { get; init; } = string.Empty;
+
+    /// <summary>这一抽用的档案序号（1 基）；没关联档案时为 0。</summary>
+    public int RosterIndex { get; init; }
+
+    /// <summary>这一抽用的名单文件名，仅用于排查。</summary>
+    public string RosterFileName { get; init; } = string.Empty;
+
+    /// <summary>这一抽实际是否朗读名字（已合并 URL 的 speech=0/1 覆盖）。</summary>
+    public bool? SpeechEnabled { get; init; }
+
+    /// <summary>这一抽实际用的朗读语音；空 = 插件设置。</summary>
+    public string? SpeechVoice { get; init; }
+
+    /// <summary>这一抽实际用的朗读语速；null = 插件设置。</summary>
+    public int? SpeechRate { get; init; }
+
+    /// <summary>这一抽实际用的朗读音量；null = 插件设置。</summary>
+    public int? SpeechVolume { get; init; }
+
     /// <summary>一次抽了多个人吗。</summary>
     public bool IsMulti => Count > 1;
 }

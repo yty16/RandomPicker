@@ -53,7 +53,8 @@ public sealed class PickerUriService : IHostedService
 
     private void OnNavigated(UriNavigationEventArgs args)
     {
-        if (!_host.Settings.EnableUriPick)
+        // 总关掉优先于一切分开关：URL 的抽选与 show/hide/toggle 全部不生效。
+        if (!_host.Settings.EnableExternalControl || !_host.Settings.EnableUriPick)
         {
             return;
         }
@@ -81,6 +82,13 @@ public sealed class PickerUriService : IHostedService
             case "toggle":
                 _host.ToggleFloatingWindowVisible();
                 return;
+        }
+
+        // 朗读路由：/speak、/speaklast、/speechon、/speechoff、/speechstop。
+        // 和 HTTP 接口共用宿主里的同一份实现，两个入口行为一致。
+        if (_host.TryHandleSpeechRoute(sub, PickRequestParser.ParseQuery(args.Uri.Query)))
+        {
+            return;
         }
 
         var path = sub.Length > 0 ? "/" + BasePath + "/" + sub : "/" + BasePath;

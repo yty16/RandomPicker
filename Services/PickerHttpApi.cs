@@ -48,7 +48,8 @@ public sealed class PickerHttpApi : IDisposable
         Stop();
 
         var settings = _host.Settings;
-        if (!settings.EnableHttpApi)
+        // 总关掉时连监听都不起；已在监听的会被上面的 Stop() 关掉。
+        if (!settings.EnableExternalControl || !settings.EnableHttpApi)
         {
             LastError = null;
             return;
@@ -190,6 +191,21 @@ public sealed class PickerHttpApi : IDisposable
                     return;
                 }
 
+                // 抽选记录：默认最近 50 条，?limit=N 可指定（1~1000）。
+                // 只返回文本记录和照片路径，不会把图片本身读出来。
+                if (path.EndsWith("/history", StringComparison.OrdinalIgnoreCase))
+                {
+                    var limit = 50;
+                    if (PickRequestParser.ParseQuery(query).TryGetValue("limit", out var rawLimit) &&
+                        int.TryParse(rawLimit, out var parsedLimit))
+                    {
+                        limit = parsedLimit;
+                    }
+
+                    await WriteAsync(stream, 200, _host.History.ToJson(limit));
+                    return;
+                }
+
                 // 悬浮窗显隐路由：/show、/hide、/toggle。和 classisland:// 同名路由共用宿主逻辑。
                 var visibilityResponse = "{\"ok\":true,\"visible\":" +
                                          (_host.IsFloatingWindowVisible ? "true" : "false") + "}";
@@ -211,6 +227,15 @@ public sealed class PickerHttpApi : IDisposable
                 {
                     _host.ToggleFloatingWindowVisible();
                     await WriteAsync(stream, 200, visibilityResponse);
+                    return;
+                }
+
+                // 朗读路由：/speak、/speaklast、/speechon、/speechoff、/speechstop。
+                // 和 classisland:// 走宿主里的同一份实现，参数与行为完全一致。
+                var lastSegment = path.TrimEnd('/').Split('/').Last().ToLowerInvariant();
+                if (_host.TryHandleSpeechRoute(lastSegment, PickRequestParser.ParseQuery(query)))
+                {
+                    await WriteAsync(stream, 200, "{\"ok\":true}");
                     return;
                 }
 
@@ -242,13 +267,16 @@ public sealed class PickerHttpApi : IDisposable
             mode = _host.Settings.Mode.ToString(),
             names = _host.Roster?.Names.Count ?? 0,
             remaining = _host.RemainingInRound,
+            history = _host.History.Count,
             last = last is null ? null : new
             {
                 text = last.DisplayText,
                 source = last.Source.ToString(),
                 count = last.Count,
                 names = last.Names,
-                time = last.Time.ToString("O")
+                time = last.Time.ToString("O"),
+                lessonState = last.LessonState,
+                photos = last.PhotoPaths
             }
         };
         return JsonSerializer.Serialize(payload);

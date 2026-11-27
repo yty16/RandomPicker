@@ -36,12 +36,19 @@ public class RosterService
     private static readonly Regex WeightSuffix = new(
         @"^(.*?)\s*\*\s*([0-9]+(?:\.[0-9]+)?)$", RegexOptions.Compiled);
 
-    public RosterService(string rosterPath)
+    /// <param name="watch">
+    /// 是否挂文件监视器。按档案名临时抽人时传 false——那种实例只读一次文件，
+    /// 不需要常驻监视器，也不会抢当前档案的文件变更通知。
+    /// </param>
+    public RosterService(string rosterPath, bool watch = true)
     {
         _rosterPath = rosterPath;
         EnsureRosterFile();
         Reload();
-        StartWatching();
+        if (watch)
+        {
+            StartWatching();
+        }
     }
 
     /// <summary>名单文件的完整路径。</summary>

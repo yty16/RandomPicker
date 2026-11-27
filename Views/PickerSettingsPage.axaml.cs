@@ -3,11 +3,14 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml;
 using Avalonia.Media.Imaging;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using ClassIsland.Core.Abstractions.Controls;
 using ClassIsland.Core.Abstractions.Services;
@@ -98,6 +101,54 @@ public sealed class WeightRow : INotifyPropertyChanged
 }
 
 /// <summary>
+/// 右键菜单自定义列表里的一行：勾选框改显隐，两个按钮调顺序。
+/// 不缓存 Visible，永远从 <see cref="PickerSettings.ContextMenuItems"/> 现读，
+/// 这样「全部显示」「恢复默认」之后行里的勾选状态自动就是新的。
+/// </summary>
+public sealed class ContextMenuRow : INotifyPropertyChanged
+{
+    private readonly PickerSettings _settings;
+    private readonly Action _save;
+    private readonly Action _changed;
+
+    public ContextMenuRow(PickerSettings settings, Action save, Action changed, string key)
+    {
+        _settings = settings;
+        _save = save;
+        _changed = changed;
+        Key = key;
+    }
+
+    public string Key { get; }
+
+    public string Label => ContextMenuCatalog.Label(Key);
+
+    public bool Visible
+    {
+        get
+        {
+            var config = _settings.ContextMenuItems.FirstOrDefault(x => x.Key == Key);
+            return config?.Visible ?? true;
+        }
+        set
+        {
+            var config = _settings.ContextMenuItems.FirstOrDefault(x => x.Key == Key);
+            if (config is null || config.Visible == value)
+            {
+                return;
+            }
+
+            config.Visible = value;
+            _save();
+            _changed();
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Visible)));
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
+/// <summary>
 /// 随机抽选的设置页。
 /// </summary>
 /// <remarks>
@@ -130,11 +181,76 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
         InitializeComponent();
 
         BuildWeightRows();
+        BuildContextMenuRows();
+        SyncRosterName();
         SyncHttpFields();
+        RefreshSpeechVoices();
+        RefreshHistory();
+        // 记录变化就在设置页里实时刷新；页面卸载时退订，避免设置页被事件拽着不放。
+        if (_service?.History is { } history)
+        {
+            history.Changed += OnHistoryChanged;
+            Unloaded += (_, _) => history.Changed -= OnHistoryChanged;
+        }
+
         _ = LoadCamerasAsync();
     }
 
     private void InitializeComponent() => AvaloniaXamlLoader.Load(this);
+
+    #region 混合抽人 / 一次拍照多人
+
+    /// <summary>混合模式下这一抽走拍照的概率（0 ~ 100）。</summary>
+    public double MixedPhotoChance
+    {
+        get => Settings.MixedPhotoChance;
+        set
+        {
+            Settings.MixedPhotoChance = (int)Math.Round(Math.Clamp(value, 0, 100));
+            Save(nameof(MixedPhotoChanceText), nameof(MixSummary));
+        }
+    }
+
+    public string MixedPhotoChanceText => $"{Math.Clamp(Settings.MixedPhotoChance, 0, 100)}%";
+
+    /// <summary>混合模式抽到名单那一侧时，是否按「本轮内不重复」抽。</summary>
+    public bool MixedRosterNoRepeat
+    {
+        get => Settings.MixedRosterNoRepeat;
+        set
+        {
+            Settings.MixedRosterNoRepeat = value;
+            Save(nameof(MixSummary));
+        }
+    }
+
+    /// <summary>拍照时一次抽几个人像（1 ~ 12）。</summary>
+    public double PhotoPickCount
+    {
+        get => Settings.PhotoPickCount;
+        set
+        {
+            Settings.PhotoPickCount = (int)Math.Round(Math.Clamp(value, 1, 12));
+            Save(nameof(PhotoPickCountText), nameof(MixSummary));
+        }
+    }
+
+    public string PhotoPickCountText => $"{Math.Clamp(Settings.PhotoPickCount, 1, 12)} 人";
+
+    /// <summary>两个新功能当前的实际行为，一眼能核对。</summary>
+    public string MixSummary
+    {
+        get
+        {
+            var chance = Math.Clamp(Settings.MixedPhotoChance, 0, 100);
+            return $"混合模式：每抽 {chance}% 概率拍照抽人，其余 {100 - chance}% 概率按名单抽人" +
+                   $"（名单侧{(Settings.MixedRosterNoRepeat ? "本轮内不重复" : "纯随机，只回避上一次")}）。" +
+                   $"拍照一次抽 {Math.Clamp(Settings.PhotoPickCount, 1, 12)} 人，" +
+                   "超过当场检出的人脸数时按人脸数封顶；URL 的 ?count= 优先。";
+        }
+    }
+
+    #endregion
 
     #region 常规与名单
 
@@ -167,6 +283,156 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
     }
 
     public string FloatingScaleText => $"{Settings.FloatingWindowScale:F2}×";
+
+    #region 悬浮窗外观与位置
+
+    /// <summary>日常显示时的不透明度（0.2 ~ 1.0）。</summary>
+    public double FloatingOpacity
+    {
+        get => Settings.FloatingWindowOpacity;
+        set
+        {
+            Settings.FloatingWindowOpacity = Math.Clamp(Math.Round(value, 2), 0.2, 1.0);
+            Save(nameof(FloatingOpacityText));
+            _service?.ApplyWindowAppearance();
+        }
+    }
+
+    public string FloatingOpacityText => $"{Settings.FloatingWindowOpacity * 100:0}%";
+
+    /// <summary>是否启用闲置自动变淡。</summary>
+    public bool IdleDimEnabled
+    {
+        get => Settings.IdleDimEnabled;
+        set
+        {
+            Settings.IdleDimEnabled = value;
+            Save(nameof(IdleDimSummary));
+            _service?.ApplyWindowAppearance();
+        }
+    }
+
+    /// <summary>闲置时的不透明度（0.1 ~ 1.0）。</summary>
+    public double IdleOpacity
+    {
+        get => Settings.IdleOpacity;
+        set
+        {
+            Settings.IdleOpacity = Math.Clamp(Math.Round(value, 2), 0.1, 1.0);
+            Save(nameof(IdleOpacityText), nameof(IdleDimSummary));
+            _service?.ApplyWindowAppearance();
+        }
+    }
+
+    public string IdleOpacityText => $"{Settings.IdleOpacity * 100:0}%";
+
+    /// <summary>
+    /// 闲置判定秒数，直接输入 0 ~ 3600。用字符串绑，输入到一半的非法内容不会打断编辑。
+    /// 0 秒 = 关闭闲置判定。
+    /// </summary>
+    public string IdleDelayText
+    {
+        get => Settings.IdleDelaySeconds.ToString(CultureInfo.InvariantCulture);
+        set
+        {
+            if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var seconds))
+            {
+                // 清空重输、或带空格/字母的半截输入：先不回写，别把光标顶回去。
+                return;
+            }
+
+            var clamped = Math.Clamp(seconds, 0, 3600);
+            Settings.IdleDelaySeconds = clamped;
+            Save(nameof(IdleDimSummary));
+            if (clamped != seconds)
+            {
+                // 超出范围时把规范后的值回显到输入框。
+                Raise(nameof(IdleDelayText));
+            }
+
+            _service?.ApplyWindowAppearance();
+        }
+    }
+
+    /// <summary>失焦时兜一次，避免不同 Avalonia 版本下 TextBox 绑定回写时机不一致。</summary>
+    private void OnIdleDelayLostFocus(object? sender, RoutedEventArgs e) =>
+        IdleDelayText = IdleDelayBox?.Text ?? string.Empty;
+
+    public string IdleDimSummary => Settings.IdleDelaySeconds <= 0
+        ? "闲置判定已关闭（判定时间为 0 秒）：不会变淡，也不会触发闲置还原。填 1 ~ 3600 秒重新启用。"
+        : $"闲置 {Settings.IdleDelaySeconds} 秒后自动降到 " +
+          $"{Settings.IdleOpacity * 100:0}% 透明度；鼠标移入、点击或抽人立即恢复。填 0 秒即关闭。";
+
+    public string DefaultPositionSummary => Settings.HasDefaultPosition
+        ? $"默认位置：X {Settings.DefaultWindowX}，Y {Settings.DefaultWindowY}。" +
+          $"当前偏离约 {(_service?.PositionOffsetFromDefault ?? 0):0} 像素。"
+        : "还没设置默认位置。把悬浮窗拖到想要的位置，点「设为当前位置」即可（右键菜单里也有）。";
+
+    public bool AutoRestoreOnBreak
+    {
+        get => Settings.AutoRestoreOnBreak;
+        set
+        {
+            Settings.AutoRestoreOnBreak = value;
+            Save();
+        }
+    }
+
+    public bool AutoRestoreOnIdle
+    {
+        get => Settings.AutoRestoreOnIdle;
+        set
+        {
+            Settings.AutoRestoreOnIdle = value;
+            Save();
+            _service?.ApplyWindowAppearance();
+        }
+    }
+
+    /// <summary>每天定时还原的时刻文本。</summary>
+    public string AutoRestoreTimes
+    {
+        get => Settings.AutoRestoreTimes;
+        set
+        {
+            Settings.AutoRestoreTimes = value ?? string.Empty;
+            Save(nameof(AutoRestoreTimesSummary));
+            _service?.RefreshAutoRestoreSchedule();
+        }
+    }
+
+    public string AutoRestoreTimesSummary
+    {
+        get
+        {
+            var times = PickerHostService.ParseRestoreTimes(Settings.AutoRestoreTimes);
+            return times.Count == 0
+                ? "留空 = 关闭。填 24 小时制时刻，多个用逗号分隔，例如 12:00,17:30，到点自动挪回默认位置。"
+                : $"已设置 {times.Count} 个时刻：{string.Join("、", times.OrderBy(x => x))}（每天到点各还原一次）";
+        }
+    }
+
+    private void OnSetDefaultPosition(object? sender, RoutedEventArgs e)
+    {
+        _service?.SetDefaultWindowPosition();
+        Dispatcher.UIThread.Post(() => Raise(nameof(DefaultPositionSummary)),
+            DispatcherPriority.Background);
+    }
+
+    private void OnRestorePositionNow(object? sender, RoutedEventArgs e)
+    {
+        _service?.RestoreWindowPosition("manual");
+        Dispatcher.UIThread.Post(() => Raise(nameof(DefaultPositionSummary)),
+            DispatcherPriority.Background);
+    }
+
+    private void OnClearDefaultPosition(object? sender, RoutedEventArgs e)
+    {
+        _service?.ClearDefaultWindowPosition();
+        Raise(nameof(DefaultPositionSummary));
+    }
+
+    #endregion
 
     /// <summary>课间禁用所有点名功能。</summary>
     public bool DisableDuringBreak
@@ -262,18 +528,61 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
 
     #endregion
 
+    /// <summary>当前选中档案的名字，改完点「改名」生效。</summary>
+    public string RosterNameText { get; set; } = "名单 1";
+
+    /// <summary>添加新档案时填的名字，留空则自动叫「名单 N」。</summary>
+    public string NewRosterNameText { get; set; } = string.Empty;
+
+    private bool _deleteRosterFile;
+
+    /// <summary>本次删除是否连名单文件一起删。默认不勾，且刻意不存档，避免下次误删。</summary>
+    public bool DeleteRosterFile
+    {
+        get => _deleteRosterFile;
+        set
+        {
+            if (_deleteRosterFile == value)
+            {
+                return;
+            }
+
+            _deleteRosterFile = value;
+            Raise(nameof(DeleteRosterFile), nameof(RemoveRosterButtonText));
+        }
+    }
+
+    private string _rosterDeleteMessage = string.Empty;
+    public string RosterDeleteMessage => _rosterDeleteMessage;
+    public bool HasRosterDeleteMessage => !string.IsNullOrEmpty(_rosterDeleteMessage);
+
+    private bool _removeRosterArmed;
+    public string RemoveRosterButtonText => _removeRosterArmed
+        ? (DeleteRosterFile ? "再点一次：连文件一起删" : "再点一次确认删除")
+        : "删除档案";
+
+    private void SyncRosterName()
+    {
+        var profiles = _service?.Profiles;
+        RosterNameText = profiles is { Count: > 0 }
+            ? profiles[Math.Clamp(Settings.ActiveRosterIndex, 1, profiles.Count) - 1].Name
+            : string.Empty;
+        Raise(nameof(RosterNameText));
+    }
+
     public string RosterSummary => _service is null
         ? "插件未就绪。"
-        : $"第 {Math.Clamp(Settings.ActiveRosterIndex, 1, PickerHostService.RosterSlots)} 份：{_service.RosterPath}\n" +
+        : $"共 {_service.Profiles.Count} 份档案，当前第 {Settings.ActiveRosterIndex} 份：{_service.RosterPath}\n" +
           "一行一个名字，保存后立即生效。行尾写 *N 可加权。";
 
-    /// <summary>五份名单的下拉选项，顺带显示各份的人数。</summary>
+    /// <summary>实际存在的名单档案，顺带显示各份的人数。</summary>
     public List<string> RosterChoices
     {
         get
         {
             var list = new List<string>();
-            for (var i = 1; i <= PickerHostService.RosterSlots; i++)
+            var count = _service?.Profiles.Count ?? 1;
+            for (var i = 1; i <= count; i++)
             {
                 list.Add(_service is null ? $"名单 {i}" : _service.RosterLabel(i));
             }
@@ -285,21 +594,96 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
     /// <summary>下拉框用的是 0 基下标，设置里存的是 1 基编号。</summary>
     public int RosterIndex
     {
-        get => Math.Clamp(Settings.ActiveRosterIndex, 1, PickerHostService.RosterSlots) - 1;
+        get => Math.Clamp(Settings.ActiveRosterIndex, 1, _service?.Profiles.Count ?? 1) - 1;
         set
         {
-            var index = Math.Clamp(value + 1, 1, PickerHostService.RosterSlots);
+            var count = _service?.Profiles.Count ?? 1;
+            var index = Math.Clamp(value + 1, 1, count);
+            _removeRosterArmed = false;
+            DeleteRosterFile = false;
+            _rosterDeleteMessage = string.Empty;
+            Raise(nameof(RemoveRosterButtonText), nameof(RosterDeleteMessage), nameof(HasRosterDeleteMessage),
+                nameof(DeleteRosterFile));
             if (Settings.ActiveRosterIndex == index)
             {
+                SyncRosterName();
                 return;
             }
 
             Settings.ActiveRosterIndex = index;
             _service?.SwitchRoster(index);
+            SyncRosterName();
             Raise(nameof(RosterIndex), nameof(RosterSummary), nameof(RosterChoices),
                 nameof(GroupSummary), nameof(WeightSummary));
             BuildWeightRows();
         }
+    }
+
+    private void OnRenameRoster(object? sender, RoutedEventArgs e)
+    {
+        if (_service is null || !_service.RenameRoster(Settings.ActiveRosterIndex, RosterNameText))
+        {
+            return;
+        }
+
+        SyncRosterName();
+        Raise(nameof(RosterChoices), nameof(RosterSummary));
+    }
+
+    private void OnAddRoster(object? sender, RoutedEventArgs e)
+    {
+        if (_service is null || _service.AddRoster(NewRosterNameText) < 0)
+        {
+            return;
+        }
+
+        NewRosterNameText = string.Empty;
+        _removeRosterArmed = false;
+        DeleteRosterFile = false;
+        _rosterDeleteMessage = string.Empty;
+        SyncRosterName();
+        Raise(nameof(RosterIndex), nameof(RosterSummary), nameof(RosterChoices),
+            nameof(NewRosterNameText), nameof(RemoveRosterButtonText), nameof(RosterDeleteMessage), nameof(HasRosterDeleteMessage),
+            nameof(DeleteRosterFile), nameof(GroupSummary), nameof(WeightSummary));
+        BuildWeightRows();
+    }
+
+    private void OnRemoveRoster(object? sender, RoutedEventArgs e)
+    {
+        if (_service is null)
+        {
+            return;
+        }
+
+        // 默认只移出列表、不碰名单文件；勾选后连文件一起删。都要点两次，防误触。
+        if (!_removeRosterArmed)
+        {
+            _removeRosterArmed = true;
+            _rosterDeleteMessage = string.Empty;
+            Raise(nameof(RemoveRosterButtonText), nameof(RosterDeleteMessage), nameof(HasRosterDeleteMessage));
+            return;
+        }
+
+        _removeRosterArmed = false;
+        var fileName = _service.Profiles.Count > 0
+            ? _service.Profiles[Math.Clamp(Settings.ActiveRosterIndex, 1, _service.Profiles.Count) - 1].FileName
+            : string.Empty;
+        if (!_service.RemoveRoster(Settings.ActiveRosterIndex, DeleteRosterFile))
+        {
+            Raise(nameof(RemoveRosterButtonText));
+            return;
+        }
+
+        _rosterDeleteMessage = _service.LastRosterFileDeleteError
+            ?? (DeleteRosterFile && !string.IsNullOrEmpty(fileName)
+                ? $"已删除档案和名单文件：{fileName}"
+                : "已移除档案，名单文件保留在配置目录。");
+        DeleteRosterFile = false;
+        SyncRosterName();
+        Raise(nameof(RosterIndex), nameof(RosterSummary), nameof(RosterChoices),
+            nameof(RemoveRosterButtonText), nameof(RosterDeleteMessage), nameof(HasRosterDeleteMessage),
+            nameof(DeleteRosterFile), nameof(GroupSummary), nameof(WeightSummary));
+        BuildWeightRows();
     }
 
     /// <summary>小组抽选的每组人数。</summary>
@@ -343,6 +727,71 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
             BuildWeightRows();
         }
     }
+
+    #region 右键菜单自定义
+
+    /// <summary>右键菜单可配置项的列表，顺序即菜单顺序。</summary>
+    public List<ContextMenuRow> ContextMenuRows { get; private set; } = [];
+
+    /// <summary>菜单里现在显示几项，给设置页标题做说明。</summary>
+    public string ContextMenuSummary =>
+        $"已显示 {Settings.ContextMenuItems.Count(x => x.Visible)} / {ContextMenuCatalog.Items.Count} 项，顺序就是右键菜单里的顺序";
+
+    /// <summary>按当前配置重建菜单行；顺手把新版本新增的项补进配置里。</summary>
+    private void BuildContextMenuRows()
+    {
+        Settings.ContextMenuItems = ContextMenuCatalog.Normalize(Settings.ContextMenuItems);
+        ContextMenuRows = Settings.ContextMenuItems
+            .Select(x => new ContextMenuRow(Settings, () => Save(),
+                () => Raise(nameof(ContextMenuSummary)), x.Key))
+            .ToList();
+        Raise(nameof(ContextMenuRows), nameof(ContextMenuSummary));
+    }
+
+    private void OnContextMenuAll(object? sender, RoutedEventArgs e)
+    {
+        foreach (var config in Settings.ContextMenuItems)
+        {
+            config.Visible = true;
+        }
+
+        Save();
+        BuildContextMenuRows();
+    }
+
+    private void OnContextMenuReset(object? sender, RoutedEventArgs e)
+    {
+        Settings.ContextMenuItems = ContextMenuCatalog.DefaultConfigs();
+        Save();
+        BuildContextMenuRows();
+    }
+
+    private void OnContextMenuMoveUp(object? sender, RoutedEventArgs e) => MoveContextMenuRow(sender, -1);
+
+    private void OnContextMenuMoveDown(object? sender, RoutedEventArgs e) => MoveContextMenuRow(sender, 1);
+
+    /// <summary>把这一行和相邻行交换位置，边界处不动。</summary>
+    private void MoveContextMenuRow(object? sender, int delta)
+    {
+        if ((sender as Control)?.Tag is not ContextMenuRow row)
+        {
+            return;
+        }
+
+        var list = Settings.ContextMenuItems;
+        var from = list.FindIndex(x => x.Key == row.Key);
+        var to = from + delta;
+        if (from < 0 || to < 0 || to >= list.Count)
+        {
+            return;
+        }
+
+        (list[from], list[to]) = (list[to], list[from]);
+        Save();
+        BuildContextMenuRows();
+    }
+
+    #endregion
 
     public List<WeightRow> WeightRows { get; private set; } = [];
 
@@ -413,6 +862,24 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
 
     #region URL 与本地接口
 
+    /// <summary>总开关：一键切断 URL 与本地 HTTP 两种外部控制。</summary>
+    public bool EnableExternalControl
+    {
+        get => Settings.EnableExternalControl;
+        set
+        {
+            Settings.EnableExternalControl = value;
+            Save(nameof(ExternalControlSummary), nameof(UriSummary), nameof(HttpStatus));
+            // 关掉时立刻停监听；重新打开时按分开关的原设置恢复。
+            _service?.RestartHttpApi();
+            Raise(nameof(ExternalControlSummary), nameof(UriSummary), nameof(HttpStatus));
+        }
+    }
+
+    public string ExternalControlSummary => Settings.EnableExternalControl
+        ? "已启用。classisland:// 链接与本地 HTTP 接口均可用，两者仍各有独立开关。"
+        : "已关闭。所有 URL 与网络控制均已切断；下面的分开关保持原设置，重新打开总开关即恢复。";
+
     public bool EnableUriPick
     {
         get => Settings.EnableUriPick;
@@ -423,9 +890,11 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
         }
     }
 
-    public string UriSummary => Settings.EnableUriPick
-        ? "已启用。用浏览器、快捷方式或命令行打开下面的 classisland:// 链接即可抽人。"
-        : "已关闭。classisland:// 链接不会触发抽选（本地 HTTP 接口是独立开关）。";
+    public string UriSummary => !Settings.EnableExternalControl
+        ? "总开关已关闭：所有 classisland:// 链接（含显示 / 隐藏）都不生效。"
+        : Settings.EnableUriPick
+            ? "已启用。用浏览器、快捷方式或命令行打开下面的 classisland:// 链接即可抽人。"
+            : "已关闭。classisland:// 链接不会触发抽选（本地 HTTP 接口是独立开关）。";
 
     public string UriExamples =>
         "classisland://plugins/randompicker/pick                 按当前模式抽一人\n" +
@@ -433,14 +902,26 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
         "classisland://plugins/randompicker/group               抽一个小组\n" +
         "classisland://plugins/randompicker/photo               拍照抽一人\n" +
         "classisland://plugins/randompicker/photo?count=2       拍照一次抽 2 人\n" +
+        "classisland://plugins/randompicker/photomulti          拍照一次抽多人（人数见设置）\n" +
+        "classisland://plugins/randompicker/photomulti?count=4  拍照一次抽 4 人\n" +
+        "classisland://plugins/randompicker/mixed               混合抽人（拍照 / 名单随机二选一）\n" +
+        "classisland://plugins/randompicker/mixed?count=3       混合抽 3 人（路线仍随机）\n" +
         "classisland://plugins/randompicker/multi               一次抽多人（人数见设置）\n" +
         "classisland://plugins/randompicker/show                显示悬浮窗\n" +
         "classisland://plugins/randompicker/hide                隐藏悬浮窗\n" +
         "classisland://plugins/randompicker/toggle              切换悬浮窗显隐\n" +
+        "classisland://plugins/randompicker/speak?text=张三，请上台  朗读指定文字\n" +
+        "classisland://plugins/randompicker/speaklast           重念最近抽中的名字\n" +
+        "classisland://plugins/randompicker/speechon            开启抽中后朗读\n" +
+        "classisland://plugins/randompicker/speechoff           关闭抽中后朗读\n" +
+        "classisland://plugins/randompicker/speechstop          打断当前朗读\n" +
+        "classisland://plugins/randompicker/pick?speech=1       这一抽强制朗读（不改全局开关）\n" +
         "classisland://plugins/randompicker/pick?kind=roster&roster=text&count=2\n" +
         "                                                      用「名单-文字.txt」抽 2 人\n" +
-        "查询参数：kind=auto|roster|photo|group、mode=random|norepeat|photo|group、\n" +
-        "          count=人数、roster=default|main|text、reveal/notify=0|1";
+        "查询参数：kind=auto|roster|photo|group|mixed、mode=random|norepeat|photo|group|mixed、\n" +
+        "          count=人数、roster=default|main|text、reveal/notify=0|1、\n" +
+        "          speech=0|1（只影响这一抽）、voice=语音名、rate=-10~10、volume=0~100\n" +
+        "          /speak 的 voice / rate / volume 不写时跟随设置；文本记得做 URL 编码";
 
     public bool EnableHttpApi
     {
@@ -464,6 +945,11 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
         get
         {
             var api = _service?.HttpApi;
+            if (!Settings.EnableExternalControl)
+            {
+                return "总开关已关闭：本地 HTTP 接口已停止监听。";
+            }
+
             if (!Settings.EnableHttpApi)
             {
                 return "未开启。只监听 127.0.0.1，不会暴露到局域网。";
@@ -483,8 +969,11 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
     public string HttpExamples =>
         "http://127.0.0.1:17890/randompicker/roster?count=3\n" +
         "http://127.0.0.1:17890/randompicker/photo?count=2\n" +
+        "http://127.0.0.1:17890/randompicker/photomulti?count=4\n" +
+        "http://127.0.0.1:17890/randompicker/mixed\n" +
         "http://127.0.0.1:17890/randompicker/group\n" +
         "http://127.0.0.1:17890/randompicker/status\n" +
+        "http://127.0.0.1:17890/randompicker/history?limit=20   最近 20 条抽选记录\n" +
         "设了令牌就加 &token=你的令牌（或 X-Picker-Token 请求头）。";
 
     private void SyncHttpFields()
@@ -511,13 +1000,272 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
 
     #endregion
 
+    #region 抽选记录
+
+    private bool _clearArmed;
+    private string _historyActionSummary = string.Empty;
+
+    private PickHistoryService? History => _service?.History;
+
+    /// <summary>界面只列最近 100 条；文件里保留多少条由「最多保留条数」决定。</summary>
+    public List<PickRecord> HistoryRecords { get; private set; } = [];
+
+    public string HistorySummary => History is null
+        ? "插件未就绪。"
+        : $"共 {History.Count} 条记录，文件：{History.FilePath}\n" +
+          "每条记录有抽选时间、抽中的名字、当时的课程 / 课间状态、抽选方式和来源；" +
+          "拍照抽人且开启「保存照片」时，还会列出 B 版特写图片的完整位置。";
+
+    /// <summary>是否记录每次抽选。关掉后已有的记录仍在，可随时导出或清空。</summary>
+    public bool EnablePickHistory
+    {
+        get => Settings.EnablePickHistory;
+        set
+        {
+            Settings.EnablePickHistory = value;
+            Save(nameof(HistorySummary));
+        }
+    }
+
+    /// <summary>最多保留条数（10 ~ 10000）。用字符串绑，输入到一半不打断编辑。</summary>
+    public string MaxPickHistoryText
+    {
+        get => Settings.MaxPickHistory.ToString(CultureInfo.InvariantCulture);
+        set
+        {
+            if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var max))
+            {
+                return;
+            }
+
+            var clamped = Math.Clamp(max, 10, 10000);
+            Settings.MaxPickHistory = clamped;
+            Save(nameof(HistorySummary));
+            if (clamped != max)
+            {
+                Raise(nameof(MaxPickHistoryText));
+            }
+        }
+    }
+
+    private void OnMaxHistoryLostFocus(object? sender, RoutedEventArgs e) =>
+        MaxPickHistoryText = MaxHistoryBox?.Text ?? string.Empty;
+
+    public string HistoryActionSummary
+    {
+        get => _historyActionSummary;
+        private set
+        {
+            _historyActionSummary = value;
+            Raise(nameof(HistoryActionSummary));
+        }
+    }
+
+    private void RefreshHistory()
+    {
+        HistoryRecords = History?.Records.Take(100).ToList() ?? [];
+        Raise(nameof(HistoryRecords), nameof(HistorySummary));
+    }
+
+    private void OnHistoryChanged(object? sender, EventArgs e) =>
+        Dispatcher.UIThread.Post(RefreshHistory);
+
+    private void OnRefreshHistory(object? sender, RoutedEventArgs e)
+    {
+        RefreshHistory();
+        HistoryActionSummary = "已刷新。";
+    }
+
+    private void OnOpenHistoryFile(object? sender, RoutedEventArgs e)
+    {
+        History?.OpenFile();
+        HistoryActionSummary = "记录文件：" + (History?.FilePath ?? "插件未就绪");
+    }
+
+    private void OnOpenHistoryFolder(object? sender, RoutedEventArgs e) =>
+        History?.OpenFolder();
+
+    private void OnExportHistoryCsv(object? sender, RoutedEventArgs e)
+    {
+        if (History is null)
+        {
+            HistoryActionSummary = "插件未就绪。";
+            return;
+        }
+
+        HistoryActionSummary = History.ExportCsv()
+            ? $"已导出两份：\n通用版（UTF-8）：{History.CsvPath}\nExcel 版（UTF-16，双击不乱码）：{History.CsvExcelPath}\n" +
+              "用 Excel / WPS 请打开「Excel 版」；若显示乱码，请用「所在文件夹」里的 _Excel.csv，或点下面的「打开 Excel 版」。"
+            : "导出失败，请检查插件配置目录是否可写。";
+    }
+
+    private void OnOpenExcelCsv(object? sender, RoutedEventArgs e)
+    {
+        if (History is null)
+        {
+            HistoryActionSummary = "插件未就绪。";
+            return;
+        }
+
+        History.OpenExcelCsv();
+        HistoryActionSummary = "已用系统关联程序打开 Excel 版 CSV（UTF-16，中文不乱码）：" + History.CsvExcelPath;
+    }
+
+    /// <summary>清空要点两次：第一次只是把后果说清楚，第二次才真的删。</summary>
+    private void OnClearHistory(object? sender, RoutedEventArgs e)
+    {
+        if (History is null)
+        {
+            return;
+        }
+
+        if (!_clearArmed)
+        {
+            _clearArmed = true;
+            HistoryActionSummary = "再点一次「清空记录」确认删除全部历史（不可恢复，建议先导出 CSV）。";
+            return;
+        }
+
+        _clearArmed = false;
+        History.Clear();
+        HistoryActionSummary = "已清空全部抽选记录。";
+        RefreshHistory();
+    }
+
+    /// <summary>记录行里每条照片路径旁的「打开」。</summary>
+    private void OnOpenRecordPhoto(object? sender, RoutedEventArgs e)
+    {
+        var path = (sender as Avalonia.Controls.Button)?.Tag as string;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        if (!File.Exists(path))
+        {
+            HistoryActionSummary = "图片已不存在：" + path;
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        }
+        catch (Exception)
+        {
+            HistoryActionSummary = "打不开图片，路径：" + path;
+        }
+    }
+
+    #endregion
+
+    #region 抽中后朗读名字
+
+    public bool EnableSpeechOnPick
+    {
+        get => Settings.EnableSpeechOnPick;
+        set
+        {
+            Settings.EnableSpeechOnPick = value;
+            Save(nameof(SpeechSummary));
+        }
+    }
+
+    public double SpeechRate
+    {
+        get => Settings.SpeechRate;
+        set
+        {
+            Settings.SpeechRate = (int)Math.Round(Math.Clamp(value, -10, 10));
+            Save(nameof(SpeechRateText));
+        }
+    }
+
+    public string SpeechRateText => Settings.SpeechRate.ToString("+0;-0;0", CultureInfo.InvariantCulture);
+
+    public double SpeechVolume
+    {
+        get => Settings.SpeechVolume;
+        set
+        {
+            Settings.SpeechVolume = (int)Math.Round(Math.Clamp(value, 0, 100));
+            Save(nameof(SpeechVolumeText));
+        }
+    }
+
+    public string SpeechVolumeText => $"{Settings.SpeechVolume}%";
+
+    /// <summary>系统语音列表，第 0 项是「系统默认」。</summary>
+    public string[] SpeechVoices { get; private set; } = new[] { "（系统默认）" };
+
+    public int SpeechVoiceIndex
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(Settings.SpeechVoiceName))
+            {
+                return 0;
+            }
+
+            var index = Array.IndexOf(SpeechVoices, Settings.SpeechVoiceName);
+            return index > 0 ? index : 0;
+        }
+        set
+        {
+            Settings.SpeechVoiceName = value > 0 && value < SpeechVoices.Length
+                ? SpeechVoices[value]
+                : null;
+            Save(nameof(SpeechSummary));
+        }
+    }
+
+    public string SpeechSummary
+    {
+        get
+        {
+            if (!EnableSpeechOnPick)
+            {
+                return "已关闭。名单抽中后只显示名字，不会出声。";
+            }
+
+            var voice = string.IsNullOrWhiteSpace(Settings.SpeechVoiceName)
+                ? "自动优先中文语音"
+                : Settings.SpeechVoiceName;
+            // 下拉里除「系统默认」外没有可选语音：朗读仍会用系统默认出声，
+            // 只是没法在这里切换，别再误说成「没有语音引擎」。
+            var tail = SpeechVoices.Length <= 1
+                ? "；系统只提供默认语音，没有可切换的语音包"
+                : "";
+            return $"已开启。名单抽中后朗读名字（{voice}）{tail}；拍照抽人与小组抽选不朗读。";
+        }
+    }
+
+    public void RefreshSpeechVoices()
+    {
+        var names = _service?.Speech.GetVoiceNames() ?? Array.Empty<string>();
+        var list = new List<string> { "（系统默认）" };
+        list.AddRange(names);
+        SpeechVoices = list.ToArray();
+        Raise(nameof(SpeechVoices), nameof(SpeechVoiceIndex), nameof(SpeechSummary));
+    }
+
+    /// <summary>按当前选中的语音 / 语速 / 音量念一句示例，方便课堂上挑一个听得清的声音。</summary>
+    private void OnSpeechPreview(object? sender, RoutedEventArgs e) =>
+        _service?.Speech.Preview("张三，李四，王五。现在开始点名。",
+            Settings.SpeechRate, Settings.SpeechVolume, Settings.SpeechVoiceName);
+
+    #endregion
+
     #region 自动化 / 规则集
 
     public string AutomationSummary =>
-        "触发器：抽中人选时、名单抽人时、拍照抽人时、一次抽多人时、当抽中指定名字时、当悬浮窗隐藏时、当悬浮窗显示时。\n" +
-        "行动：抽选一次、名单抽人、拍照抽人、一次抽多人、抽一个小组、隐藏悬浮窗、显示悬浮窗（在「添加行动 → 随机抽选」）。\n" +
-        "规则：最近抽中的人是、最近一次抽选方式是、本轮剩余人数不超过。\n" +
-        "把「触发器 + 规则集 + 行动」组合起来就是一条自动化工作流。";
+        "触发器：抽中人选时、名单抽人时、拍照抽人时、一次抽多人时、当抽中指定名字时、\n" +
+        "        当悬浮窗隐藏时、当悬浮窗显示时、当悬浮窗位置还原时。\n" +
+        "行动：抽选一次、名单抽人、拍照抽人、拍照抽多人、一次抽多人、混合抽人、抽一个小组、\n" +
+        "      隐藏悬浮窗、显示悬浮窗、还原悬浮窗位置（在「添加行动 → 随机抽选」）。\n" +
+        "      「拍照抽多人」「混合抽人」不填人数时按本页设置，填了以填的为准。\n" +
+        "规则：最近抽中的人是、最近一次抽选方式是、本轮剩余人数不超过、悬浮窗偏离默认位置。\n" +
+        "例：当悬浮窗位置还原时 → 行动「隐藏悬浮窗」（位置归位后自动收起）。";
 
     public string SampleSummary
     {
@@ -754,6 +1502,80 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
         }
     }
 
+    /// <summary>照片保存目录。留空 = 插件配置目录下的「照片」子目录。</summary>
+    public string PhotoSaveDirectory
+    {
+        get => Settings.PhotoSaveDirectory;
+        set
+        {
+            Settings.PhotoSaveDirectory = value?.Trim() ?? string.Empty;
+            Save(nameof(PhotoSaveDirectory), nameof(PhotoSaveDirectorySummary));
+        }
+    }
+
+    /// <summary>当前实际生效的保存目录，界面上直接显示出来。</summary>
+    public string PhotoSaveDirectorySummary =>
+        "当前：" + EffectivePhotoDirectory() +
+        "。留空则存到插件配置目录下的「照片」文件夹；目录不存在会自动创建。";
+
+    private string EffectivePhotoDirectory()
+    {
+        // 直接从输入框取值，不依赖 TextBox 绑定的回写时机。
+        var custom = (PhotoDirBox?.Text ?? Settings.PhotoSaveDirectory ?? string.Empty).Trim();
+        return custom.Length > 0
+            ? custom
+            : Path.Combine(_service?.ConfigFolder ?? string.Empty, "照片");
+    }
+
+    private async void OnBrowsePhotoDir(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var provider = TopLevel.GetTopLevel(this)?.StorageProvider;
+            if (provider is null)
+            {
+                return;
+            }
+
+            var folders = await provider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                Title = "选择照片保存目录",
+                AllowMultiple = false
+            });
+            if (folders.Count == 0)
+            {
+                return;
+            }
+
+            var path = folders[0].TryGetLocalPath();
+            if (string.IsNullOrEmpty(path))
+            {
+                return;
+            }
+
+            PhotoSaveDirectory = path;
+            PhotoDirBox.Text = path;
+        }
+        catch (Exception)
+        {
+            // 选不了目录就继续手填路径，不打断设置页。
+        }
+    }
+
+    private void OnOpenPhotoDir(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dir = EffectivePhotoDirectory();
+            Directory.CreateDirectory(dir);
+            Process.Start(new ProcessStartInfo(dir) { UseShellExecute = true });
+        }
+        catch (Exception)
+        {
+            // 目录打不开不影响其它设置。
+        }
+    }
+
     #endregion
 
     #region 试拍
@@ -783,6 +1605,15 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
 
     public bool HasPreview => _lastShot?.Annotated is not null;
 
+    /// <summary>预览图按 MaxHeight=420 / MaxWidth=620 等比缩放后的尺寸。</summary>
+    private double PreviewScale => _lastShot is null
+        ? 1
+        : Math.Min(1, Math.Min(420.0 / Math.Max(1, _lastShot.FrameHeight),
+            620.0 / Math.Max(1, _lastShot.FrameWidth)));
+
+    public double PreviewDisplayWidth => _lastShot is null ? 0 : _lastShot.FrameWidth * PreviewScale;
+    public double PreviewDisplayHeight => _lastShot is null ? 0 : _lastShot.FrameHeight * PreviewScale;
+
     #endregion
 
     private async Task LoadCamerasAsync()
@@ -811,7 +1642,8 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
 
         _shooting = true;
         _lastShot = null;
-        Raise(nameof(ShotSummary), nameof(CanShoot), nameof(Preview), nameof(HasPreview));
+        Raise(nameof(ShotSummary), nameof(CanShoot), nameof(Preview), nameof(HasPreview),
+            nameof(PreviewDisplayWidth), nameof(PreviewDisplayHeight));
 
         try
         {
@@ -827,7 +1659,8 @@ public partial class PickerSettingsPage : SettingsPageBase, INotifyPropertyChang
         {
             _shooting = false;
             Raise(nameof(ShotSummary), nameof(CanShoot), nameof(Preview), nameof(HasPreview),
-                nameof(KeepAliveSummary));
+                nameof(KeepAliveSummary),
+                nameof(PreviewDisplayWidth), nameof(PreviewDisplayHeight));
         }
     }
 
